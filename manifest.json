@@ -1,0 +1,31 @@
+{
+  "manifest_version": 3,
+  "name": "Turbo Replicator",
+  "version": "1.0.0",
+  "description": "This is an extension that replicates the events from one tab into another tab of the same origin",
+  "icons": {
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  },
+  "action": {
+    "default_popup": "index.html",
+    "default_title": "Turbo Replicator",
+    "default_icon": {
+      "16": "icons/16.png",
+      "48": "icons/48.png",
+      "128": "icons/128.png"
+    }
+  },
+  "web_accessible_resources": [
+    {
+      "resources": ["images/512.png"],
+      "matches": ["*://*/*"]
+    }
+  ],
+  "host_permissions": ["<all_urls>"],
+  "permissions": [
+    "scripting",
+    "activeTab"
+  ]
+}
+
