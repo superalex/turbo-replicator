@@ -7,19 +7,41 @@
   if (globalThis.__TURBO_REPLICATOR) return
 
   const pointerEvents = [
-    'click', 
-    'dblclick', 
-    'pointercancel', 
-    'pointerover', 
-    'pointerout', 
-    'pointerenter', 
-    'pointerleave', 
-    'pointermove', 
-    'pointerdown', 
+    'click',
+    'dblclick',
+    'auxclick',
+    'contextmenu',
+    'pointercancel',
+    'pointerover',
+    'pointerout',
+    'pointerenter',
+    'pointerleave',
+    'pointermove',
+    'pointerdown',
     'pointerup'
-  ] 
-  
+  ]
+
+  // Muchas librerías (especialmente las que pintan sobre <canvas>) escuchan
+  // los eventos mouse* en vez de los pointer*. Hay que replicarlos también
+  // para que cosas como el pan con el botón central funcionen.
+  const mouseEvents = [
+    'mousedown',
+    'mousemove',
+    'mouseup',
+    'mouseover',
+    'mouseout',
+    'mouseenter',
+    'mouseleave'
+  ]
+
   const keyEvents = ['keyup', 'keydown', 'keypress']
+
+  // Los tipos que, aunque entren por onPointer, en el receptor despacharemos
+  // como MouseEvent en lugar de PointerEvent.
+  const dispatchAsMouseEvent = new Set([
+    ...mouseEvents,
+    'contextmenu'
+  ])
 
   const peerId = crypto.randomUUID()
   const peers = new Map()
@@ -29,7 +51,7 @@
   broadcastChannel.addEventListener('message', (e) => {
     const message = e.data
     if (message.id === peerId) return
-    if (pointerEvents.includes(message.type)) {
+    if (pointerEvents.includes(message.type) || mouseEvents.includes(message.type)) {
 
       if (!peerCoordinates.has(message.id)) {
         peerCoordinates.set(message.id, { x: message.payload.x, y: message.payload.y })
@@ -48,7 +70,7 @@
         peerElement.style.zIndex = 10000
         peerElement.style.pointerEvents = 'none'
         peerElement.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="16px" height="16px" viewBox="0 0 24 24" fill="none"><path d="M22 10.2069L3 3L10.2069 22L13.4828 13.4828L22 10.2069Z" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
-        document.body.appendChild(peerElement)  
+        document.body.appendChild(peerElement)
         peers.set(message.id, peerElement)
       } else {
         const peerElement = peers.get(message.id)
@@ -56,11 +78,12 @@
         peerElement.style.top = message.payload.y + 'px'
       }
       const element = document.elementFromPoint(message.payload.x, message.payload.y)
+      const EventClass = dispatchAsMouseEvent.has(message.type) ? MouseEvent : PointerEvent
       if (!element) {
         console.warn(`Element with path "${message.path}" not found`)
-        window.dispatchEvent(new PointerEvent(message.type, message.payload)) 
+        window.dispatchEvent(new EventClass(message.type, message.payload))
       } else {
-        element.dispatchEvent(new PointerEvent(message.type, message.payload))
+        element.dispatchEvent(new EventClass(message.type, message.payload))
       }
     } else if (keyEvents.includes(message.type)) {
       const element = document.querySelector(message.path)
@@ -71,23 +94,49 @@
         element.dispatchEvent(new KeyboardEvent(message.type, message.payload)) 
       }
     } else if (message.type === 'wheel') {
-      const element = document.querySelector(message.path)
-      if (!element) {
-        console.warn(`Element with path "${message.path}" not found`)
-        const { x, y } = peerCoordinates.get(message.id)
-        const element = document.elementFromPoint(x, y)
-        const scrollable = getScrollableElement(element)
-        if (!scrollable) {
-          console.warn(`Element at coordinates "${x}, ${y}" not found`)
-          window.dispatchEvent(new WheelEvent(message.type, message.payload)) 
+
+      const { clientX, clientY } = message.payload
+      let target = (clientX != null && clientY != null)
+        ? document.elementFromPoint(clientX, clientY)
+        : null
+      if (!target && message.path) {
+        target = document.querySelector(message.path)
+      }
+
+      // Ctrl+wheel
+      if (message.payload.ctrlKey) {
+        ;(target || document.scrollingElement).dispatchEvent(
+          new WheelEvent(message.type, message.payload)
+        )
+        return
+      }
+
+      const scrollable = getScrollableElement(target) || document.scrollingElement
+      const { deltaX = 0, deltaY = 0, deltaMode = 0 } = message.payload
+      let dx = deltaX
+      let dy = deltaY
+      if (deltaMode === 1) {
+        // DOM_DELTA_LINE: aproximamos una línea a 16px (mismo criterio que la mayoría de navegadores).
+        dx *= 16
+        dy *= 16
+      } else if (deltaMode === 2) {
+        // DOM_DELTA_PAGE: una página = tamaño del viewport del scrollable.
+        dx *= scrollable.clientWidth
+        dy *= scrollable.clientHeight
+      }
+      scrollable.scrollBy({ left: dx, top: dy })
+      ;(target || scrollable).dispatchEvent(new WheelEvent(message.type, message.payload))
+    } else if (message.type === 'scroll') {
+      if (message.path) {
+        const element = document.querySelector(message.path)
+        if (element) {
+          element.scrollLeft = message.payload.scrollLeft
+          element.scrollTop = message.payload.scrollTop
           return
         }
-        scrollable.dispatchEvent(new WheelEvent(message.type, message.payload))
-      } else {
-        element.dispatchEvent(new WheelEvent(message.type, message.payload)) 
+        console.warn(`Element with path "${message.path}" not found`)
       }
-    } else if (message.type === 'scroll') {
-      window.scrollTo(message.payload.scrollX, message.payload.scrollY)
+      window.scrollTo(message.payload.scrollLeft, message.payload.scrollTop)
     } else if (message.type === 'popstate') {
       history.back()
     } else if (message.type === 'hashchange') {
@@ -150,44 +199,62 @@
   function onPointer(e) {
     if (!e.isTrusted) return
     const path = getQueryPath(e.target)
+    const payload = {
+      bubbles: true,
+      cancelable: true,
+
+      detail: e.detail,
+
+      altKey: e.altKey,
+      ctrlKey: e.ctrlKey,
+      shiftKey: e.shiftKey,
+      metaKey: e.metaKey,
+
+      button: e.button,
+      buttons: e.buttons,
+
+      layerX: e.layerX,
+      layerY: e.layerY,
+      clientX: e.clientX,
+      clientY: e.clientY,
+      movementX: e.movementX,
+      movementY: e.movementY,
+      offsetX: e.offsetX,
+      offsetY: e.offsetY,
+      pageX: e.pageX,
+      pageY: e.pageY,
+      screenX: e.screenX,
+      screenY: e.screenY,
+      x: e.x,
+      y: e.y
+    }
+
+    // Campos propios de PointerEvent. Solo aparecen si el evento original era
+    // un PointerEvent; para los mouse* quedan fuera para que el receptor
+    // pueda reconstruir un MouseEvent "limpio".
+    if (e instanceof PointerEvent) {
+      payload.pointerId = e.pointerId
+      payload.pointerType = e.pointerType || 'mouse'
+      payload.isPrimary = e.isPrimary
+      payload.pressure = e.pressure
+      payload.tangentialPressure = e.tangentialPressure
+      payload.tiltX = e.tiltX
+      payload.tiltY = e.tiltY
+      payload.twist = e.twist
+      payload.width = e.width
+      payload.height = e.height
+    }
+
     broadcastChannel.postMessage({
       id: peerId,
       type: e.type,
       path: path,
-      payload: {
-        bubbles: true,
-        cancelable: true,
-
-        detail: e.detail,
-
-        altKey: e.altKey,
-        ctrlKey: e.ctrlKey,
-        shiftKey: e.shiftKey,
-        metaKey: e.metaKey,
-
-        button: e.button,
-        buttons: e.buttons,
-
-        layerX: e.layerX,
-        layerY: e.layerY,
-        clientX: e.clientX,
-        clientY: e.clientY,
-        movementX: e.movementX,
-        movementY: e.movementY,
-        offsetX: e.offsetX,
-        offsetY: e.offsetY,
-        pageX: e.pageX,
-        pageY: e.pageY,
-        screenX: e.screenX,
-        screenY: e.screenY,
-        x: e.x,
-        y: e.y
-      }
+      payload
     })
   }
 
   function onWheel(e) {
-    if (!e.isTrusted) return 
+    if (!e.isTrusted) return
     const path = getQueryPath(e.target)
     broadcastChannel.postMessage({
       id: peerId,
@@ -201,6 +268,22 @@
         ctrlKey: e.ctrlKey,
         shiftKey: e.shiftKey,
         metaKey: e.metaKey,
+
+        button: e.button,
+        buttons: e.buttons,
+
+        clientX: e.clientX,
+        clientY: e.clientY,
+        layerX: e.layerX,
+        layerY: e.layerY,
+        offsetX: e.offsetX,
+        offsetY: e.offsetY,
+        pageX: e.pageX,
+        pageY: e.pageY,
+        screenX: e.screenX,
+        screenY: e.screenY,
+        x: e.x,
+        y: e.y,
 
         deltaX: e.deltaX,
         deltaY: e.deltaY,
@@ -267,28 +350,38 @@
 
   function onScroll(e) {
     if (!e.isTrusted) return
+    // Los scrolls de elementos internos no burbujean hasta window, por eso escuchamos
+    // este handler en fase de captura. Distinguimos entre scroll del documento y de un elemento.
+    const isDocumentScroll = e.target === document || e.target === document.documentElement
+    const target = isDocumentScroll ? document.scrollingElement : e.target
     broadcastChannel.postMessage({
       id: peerId,
       type: e.type,
-      path: null,
+      path: isDocumentScroll ? null : getQueryPath(target),
       payload: {
-        scrollX: window.scrollX,
-        scrollY: window.scrollY,
+        scrollLeft: isDocumentScroll ? window.scrollX : target.scrollLeft,
+        scrollTop: isDocumentScroll ? window.scrollY : target.scrollTop,
       }
     })
   }
 
-  window.addEventListener('popstate', onPopState)
-  window.addEventListener('hashchange', onHashChange)
-  window.addEventListener('wheel', onWheel)
-  window.addEventListener('scroll', onScroll)
+  // Registramos todo en fase de captura: así recibimos los eventos antes de
+  // que cualquier listener del sitio haga stopPropagation.
+  window.addEventListener('popstate', onPopState, true)
+  window.addEventListener('hashchange', onHashChange, true)
+  window.addEventListener('wheel', onWheel, true)
+  window.addEventListener('scroll', onScroll, true)
 
   for (const pointerEvent of pointerEvents) {
-    window.addEventListener(pointerEvent, onPointer)
+    window.addEventListener(pointerEvent, onPointer, true)
+  }
+
+  for (const mouseEvent of mouseEvents) {
+    window.addEventListener(mouseEvent, onPointer, true)
   }
 
   for (const keyEvent of keyEvents) {
-    window.addEventListener(keyEvent, onKey)
+    window.addEventListener(keyEvent, onKey, true)
   }
 
   const replicating = document.createElement('div')
